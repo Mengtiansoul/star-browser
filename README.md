@@ -315,4 +315,6 @@ MIT
 ### 其它
 - 日志轮转：启动时若 host.log > 2MB 则挪成 host.log.1（只留一份）。
 - 日志降噪：`dom watcher inject -> already` 只在状态变化时记一次（之前每轮刷屏）。
-- `scripts/selftest.mjs`：一条命令自检（health → 开放页 → 反检测探针 → 拟人点击/打字/滚动 → 截图 → 退出码）。
+- `scripts/selftest.mjs`：一条命令自检（health → config → 本地测试页 → 拟人点击/打字/滚动断言 → 反检测探针 → 截图 → resources → export_state → 退出码）。
+  用法：`node scripts/selftest.mjs`（可加 `--port 9443` / 看 `--no-human` 环境 HUMANIZE=0 时点击断言自动放宽）。2026-12-30 实测 16 项全过：
+  拟人点击 1378ms / 鼠标移动 20 次 / down→up 111ms；打字 2539ms；滚动 scrollY=600；webdriver=false；UA 无 Headless；Runtime.enable 泄漏 false；plugins=5。
