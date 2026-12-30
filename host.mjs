@@ -262,13 +262,9 @@ async function rawEnsureBrowser() {
     '--autoplay-policy=user-gesture-required',
     '--disable-background-networking',
   ];
-  // 代理：配了才走（--proxy-server），没配继续 --no-proxy-server（绕开系统里那个可能死掉的代理）
-  if (PROXY) {
-    args.push('--proxy-server=' + PROXY);
-    args.push('--proxy-bypass-list=localhost;127.0.0.1;[::1]');
-  } else {
-    args.push('--no-proxy-server');
-  }
+  // 代理：没配就 --no-proxy-server（绕开系统里那个可能死掉的代理）；
+  // 配了则用 Playwright 的 proxy 选项（context.request 也会跟着走代理）
+  if (!PROXY) args.push('--no-proxy-server');
   if (HEADLESS) args.push('--headless=new');
   const edgeExe = findEdge(); // env → 常见安装位置 → PATH，找不到会抛一条能照着做的错误
   const launchOpts = {
@@ -282,6 +278,7 @@ async function rawEnsureBrowser() {
   // 时区 / 语言跟代理出口对齐（不配就跟随系统真值）
   if (TIMEZONE_ID) launchOpts.timezoneId = TIMEZONE_ID;
   if (LOCALE) launchOpts.locale = LOCALE;
+  if (PROXY) launchOpts.proxy = { server: PROXY, bypass: 'localhost,127.0.0.1,[::1]' };
   // 登录态恢复：pending 文件存在 → 这次启动载入，成功后就删掉（一次性）
   const pendingState = fs.existsSync(STORAGE_STATE_IMPORT) ? STORAGE_STATE_IMPORT : '';
   if (pendingState) launchOpts.storageState = pendingState;
@@ -1047,12 +1044,16 @@ const server = http.createServer(async (req, res) => {
     // 出口 IP 自检（走浏览器同一个网络上下文：有代理就是代理出口）
     if (op === 'egress') {
       try { await ensureBrowser(); } catch (e) { return send(503, { ok: false, error: 'browser not available: ' + (e.message || e) }); }
+      let p;
       try {
-        const r = await context.request.get('https://api.ipify.org?format=json', { timeout: 15000, failOnStatusCode: false });
-        const text = await r.text();
-        return send(200, { ok: true, status: r.status(), body: text.slice(0, 500) });
+        p = await context.newPage();
+        await p.goto('https://api.ipify.org/?format=json', { timeout: 20000, waitUntil: 'domcontentloaded' });
+        const text = await p.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => '');
+        return send(200, { ok: true, body: String(text || '').trim().slice(0, 500) });
       } catch (e) {
         return send(502, { ok: false, error: 'egress check failed: ' + String((e && e.message) || e).split('\n')[0] });
+      } finally {
+        try { if (p && !p.isClosed()) await p.close(); } catch {}
       }
     }
 

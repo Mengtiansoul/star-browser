@@ -282,3 +282,36 @@ MIT
 - **注意**：不再监听 CDP 9227（patchright 用 pipe 驱动它自己 launch 的浏览器）。所有能力走 host 的 HTTP 端口 9443（`/rpc`）。原先直连 9227 的脚本需改为调用 9443 或改用插件工具。
 - **关闭管家**：`POST http://127.0.0.1:9443/rpc {"op":"quit"}` 关闭浏览器；随后守护会重新拉起（如果要彻底停：在 `<data>` 下建 `stop-host.flag` 再 quit）。
 - 备份：`Fan_xing\backup\star-browser-stealth-20261230\`。
+
+## 2026-12-30 第二轮：拟人化 + 代理联动 + 登录态备份
+
+### 配置文件（改完重启管家生效）
+`<data>/browser-config.json`（默认在 `Fan_xing\browser\data\browser-config.json`）：
+
+```json
+{ "proxy": "", "timezone": "", "locale": "", "humanize": true }
+```
+
+- `proxy`：空 = 直连（`--no-proxy-server`）；填 `http://127.0.0.1:7890` 之类即走代理（Playwright 的 proxy 选项，页面与 context.request 都走它）。支持 `http://` / `socks5://`，带账号密码的写 `http://user:pass@host:port`。
+- `timezone` / `locale`：空 = 跟随系统；挂了代理就填跟出口一致的（如 `America/Los_Angeles` + `en-US`），浏览器时区/语言跟着变，身份不打架。实测：配 tz=America/Los_Angeles、locale=en-US 后 `Intl.DateTimeFormat().resolvedOptions().timeZone` 与 `navigator.language` 都对上了。
+- `humanize`：默认 true。`false` 关掉拟人化、恢复瞬移式操作。
+- 环境变量优先：`STAR_BROWSER_PROXY` / `_TIMEZONE` / `_LOCALE` / `_HUMANIZE`。
+- 改完发 `POST /rpc {"op":"quit"}`，守护 3 秒后重拉即可生效；`{"op":"config"}` 看当前生效值（代理密码打码）。
+
+### 拟人化输入（默认开）
+- 鼠标：贝塞尔曲线轨迹（10~52 步、每步 6~20ms 随机）+ 点击前随机停留，点击落在元素盒子的中间 1/3 随机点，按下-抬起间隔 50~130ms。
+- 打字：逐字 + 35~130ms 随机间隔，7% 概率走神停顿 120~360ms；>140 字的长文本自动加速。`replace` 系列表清空再逐字打。
+- 滚动：总距离拆成 3~4 段 `mouse.wheel`，每段递减（惯性感），段间 35~110ms 随机停顿。
+- 整体关：`humanize:false`。
+- 自测（见 `scripts/selftest.mjs`）：click 后页面计数 +1、mousemove 计数 10~30、mousedown→mouseup 约 95ms、scrollY=600。
+
+### 新 RPC ops
+- `{"op":"config"}` → 当前生效配置。`{"op":"egress"}` → 用独立页面访问 api.ipify.org，返回出口 IP JSON（验证代理是否生效）。
+- `{"op":"export_state"[,"outDir","filename"]}` → 把当前 cookies + localStorage (+IndexedDB) 导出为 storage state 文件，默认落 `<data>/state-backup/storage-state-<时间>.json`，返回 cookies/origins 数与字节数。
+- `{"op":"import_state","path":"..."}` → 排队成「下次启动载入」；发 `quit` 后守护重拉时由 `launchPersistentContext` 的 `storageState` 载入，载入成功自动删 pending 文件（一次性）。
+- 说明：storageState 不含 IndexedDB 之外的历史缓存；账号登录态的主载体是 cookies+localStorage，备份够用。备份文件含登录凭据，目录已收紧 ACL（同 profile：只 32320/SYSTEM/Administrators）。
+
+### 其它
+- 日志轮转：启动时若 host.log > 2MB 则挪成 host.log.1（只留一份）。
+- 日志降噪：`dom watcher inject -> already` 只在状态变化时记一次（之前每轮刷屏）。
+- `scripts/selftest.mjs`：一条命令自检（health → 开放页 → 反检测探针 → 拟人点击/打字/滚动 → 截图 → 退出码）。
