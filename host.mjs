@@ -224,6 +224,42 @@ async function humanWheel(page, dy) {
 }
 
 let ensurePromise = null;
+
+/**
+ * 自己恢复 storageState（2026-12-30 第二轮）：
+ * Playwright 的 launch storageState / context.cookies() 在 patchright 1.66 的
+ * 持久 context 上实测拿不到 cookie（返回 0），所以改用 CDP：
+ *   Network.setCookies 写 cookie；每个 origin 开临时页写 localStorage 再关掉。
+ */
+async function restoreStorageState(ctx, file) {
+  const st = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const cookies = (st.cookies || []).map((c) => ({
+    name: c.name, value: c.value, domain: c.domain, path: c.path,
+    expires: typeof c.expires === 'number' ? c.expires : -1,
+    httpOnly: !!c.httpOnly, secure: !!c.secure,
+    sameSite: ['Strict', 'Lax', 'None'].includes(c.sameSite) ? c.sameSite : 'Lax',
+  }));
+  const pages = ctx.pages().filter((p) => !p.isClosed());
+  const base = pages[0] || await ctx.newPage();
+  if (cookies.length) {
+    const cdp = await ctx.newCDPSession(base);
+    await cdp.send('Network.setCookies', { cookies });
+    await cdp.detach().catch(() => {});
+  }
+  for (const o of st.origins || []) {
+    if (!o || !o.origin || !Array.isArray(o.localStorage) || !o.localStorage.length) continue;
+    let p = null;
+    try {
+      p = await ctx.newPage();
+      await p.goto(o.origin, { timeout: 30000, waitUntil: 'domcontentloaded' }).catch(() => {});
+      await p.evaluate((items) => {
+        for (const it of items) { try { localStorage.setItem(it.name, it.value); } catch {} }
+      }, o.localStorage);
+    } catch {}
+    finally { try { if (p && !p.isClosed()) await p.close(); } catch {} }
+  }
+}
+
 async function ensureBrowser() {
   // in-flight 锁：两个请求同时进来不能各 launch 一次（后一个会因 profile 被占超时，
   // 超时后 Playwright 把先起来、已 attach 的那个 Edge 一起杀掉）
@@ -281,10 +317,15 @@ async function rawEnsureBrowser() {
   if (PROXY) launchOpts.proxy = { server: PROXY, bypass: 'localhost,127.0.0.1,[::1]' };
   // 登录态恢复：pending 文件存在 → 这次启动载入，成功后就删掉（一次性）
   const pendingState = fs.existsSync(STORAGE_STATE_IMPORT) ? STORAGE_STATE_IMPORT : '';
-  if (pendingState) launchOpts.storageState = pendingState;
   const ctx = await chromium.launchPersistentContext(PROFILE, launchOpts);
   if (pendingState) {
-    try { fs.unlinkSync(pendingState); log('storage state restore: pending file consumed'); } catch {}
+    try {
+      await restoreStorageState(ctx, pendingState);
+      try { fs.unlinkSync(pendingState); } catch {}
+      log('storage state restore: ok, pending file consumed');
+    } catch (e) {
+      log('storage state restore failed: ' + String((e && e.message) || e).split('\n')[0]);
+    }
   }
   attachedBrowser = null;  // 自己的 context，quit 时真 close
   spawnedEdgePid = null;
@@ -1005,7 +1046,9 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // 登出态导出：把当前 cookies + localStorage(+IndexedDB) 存成一个 storage state 文件
+    // 登录态导出：cookies（CDP Storage.getCookies）+ 各页面 origin 的 localStorage，
+    // 写成 Playwright storageState 格式。不用 context.storageState()：
+    // 在 patchright 1.66 + 本机持久 profile 上实测返回空 / indexedDB 选项还会挂起。
     if (op === 'export_state') {
       try { await ensureBrowser(); } catch (e) { return send(503, { ok: false, error: 'browser not available: ' + (e.message || e) }); }
       if (!context) return send(503, { ok: false, error: 'no browser context' });
@@ -1014,16 +1057,37 @@ const server = http.createServer(async (req, res) => {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
       const name = rpc.filename ? String(rpc.filename) : ('storage-state-' + stamp + '.json');
       const out = path.join(dir, name);
-      let usedIdb = true;
-      try { await context.storageState({ path: out, indexedDB: true }); }
-      catch { usedIdb = false; await context.storageState({ path: out }); }
-      let cookies = 0, origins = 0, bytes = 0;
-      try {
-        const j = JSON.parse(fs.readFileSync(out, 'utf8'));
-        cookies = (j.cookies || []).length; origins = (j.origins || []).length; bytes = fs.statSync(out).size;
-      } catch {}
-      log('export_state: ' + out + ' (cookies=' + cookies + ', origins=' + origins + ', indexedDB=' + usedIdb + ')');
-      return send(200, { ok: true, path: out, cookies, origins, bytes, indexedDB: usedIdb });
+      const pages = context.pages().filter((p) => !p.isClosed());
+      let cdp = null;
+      let rawCookies = [];
+      if (pages.length) {
+        cdp = await context.newCDPSession(pages[0]);
+        try { rawCookies = (await cdp.send('Storage.getCookies')).cookies || []; } catch {}
+        await cdp.detach().catch(() => {});
+      }
+      const cookies = rawCookies.map((c) => ({
+        name: c.name, value: c.value, domain: c.domain, path: c.path,
+        expires: typeof c.expires === 'number' ? c.expires : -1,
+        httpOnly: !!c.httpOnly, secure: !!c.secure,
+        // CDP 对部分 cookie 不给 sameSite → Playwright 载入时要求必填，缺省按 Lax
+        sameSite: ['Strict', 'Lax', 'None'].includes(c.sameSite) ? c.sameSite : 'Lax',
+      }));
+      const origins = [];
+      const seen = new Set();
+      for (const p of pages) {
+        try {
+          const u = new URL(p.url());
+          if (!/^https?:$/.test(u.protocol) || seen.has(u.origin)) continue;
+          seen.add(u.origin);
+          const items = await p.evaluate(() => Object.entries(localStorage).map(([n, v]) => ({ name: n, value: v })));
+          if (items && items.length) origins.push({ origin: u.origin, localStorage: items });
+        } catch {}
+      }
+      const state = { cookies, origins };
+      fs.writeFileSync(out, JSON.stringify(state));
+      const bytes = fs.statSync(out).size;
+      log('export_state: ' + out + ' (cookies=' + cookies.length + ', origins=' + origins.length + ')');
+      return send(200, { ok: true, path: out, cookies: cookies.length, origins: origins.length, bytes });
     }
 
     // 登录态恢复：把 state 文件排队成「下次启动载入」——调 quit 后守护重拉即生效（一次性）

@@ -307,9 +307,10 @@ MIT
 
 ### 新 RPC ops
 - `{"op":"config"}` → 当前生效配置。`{"op":"egress"}` → 用独立页面访问 api.ipify.org，返回出口 IP JSON（验证代理是否生效）。
-- `{"op":"export_state"[,"outDir","filename"]}` → 把当前 cookies + localStorage (+IndexedDB) 导出为 storage state 文件，默认落 `<data>/state-backup/storage-state-<时间>.json`，返回 cookies/origins 数与字节数。
-- `{"op":"import_state","path":"..."}` → 排队成「下次启动载入」；发 `quit` 后守护重拉时由 `launchPersistentContext` 的 `storageState` 载入，载入成功自动删 pending 文件（一次性）。
-- 说明：storageState 不含 IndexedDB 之外的历史缓存；账号登录态的主载体是 cookies+localStorage，备份够用。备份文件含登录凭据，目录已收紧 ACL（同 profile：只 32320/SYSTEM/Administrators）。
+- `{"op":"export_state"[,"outDir","filename"]}` → 把当前 cookies（CDP `Storage.getCookies`）+ 当前已打开页面的 localStorage 导出为 Playwright storageState 格式文件，默认落 `<data>/state-backup/storage-state-<时间>.json`，返回 cookies/origins 数与字节数（实测 20 cookies / 63850 bytes）。
+- `{"op":"import_state","path":"..."}` → 排队成「下次启动载入」；发 `quit` 后守护重拉时恢复：CDP `Network.setCookies` 写 cookie，每个 origin 开临时页写 localStorage，成功自动删 pending 文件（一次性）。实测导入再导出 cookies 仍为 20。
+- 为什么不用 Playwright 自带的 `storageState`：在 patchright 1.66 的持久 context 上实测 `context.storageState()` 返回空、`indexedDB:true` 会挂起、`launchPersistentContext({storageState})` 载入后读不到 cookie、`context.cookies()` 也返回 0 —— 所以全走 CDP 自己做。
+- 说明：只备份 cookies + 页面 localStorage（不含 IndexedDB/缓存）；账号登录态的主载体就是这两样。localStorage 只覆盖「导出时还开着的页面」的 origin，想多带几个 origin 就先各开一个标签。备份文件含登录凭据，目录已收紧 ACL（同 profile：只 32320/SYSTEM/Administrators）。
 
 ### 其它
 - 日志轮转：启动时若 host.log > 2MB 则挪成 host.log.1（只留一份）。
