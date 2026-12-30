@@ -318,3 +318,14 @@ MIT
 - `scripts/selftest.mjs`：一条命令自检（health → config → 本地测试页 → 拟人点击/打字/滚动断言 → 反检测探针 → 截图 → resources → export_state → 退出码）。
   用法：`node scripts/selftest.mjs`（可加 `--port 9443` / 看 `--no-human` 环境 HUMANIZE=0 时点击断言自动放宽）。2026-12-30 实测 16 项全过：
   拟人点击 1378ms / 鼠标移动 20 次 / down→up 111ms；打字 2539ms；滚动 scrollY=600；webdriver=false；UA 无 Headless；Runtime.enable 泄漏 false；plugins=5。
+
+### DSH 插件修复（2026-12-30 晚，根因）
+- 症状：把 dsh-star-browser 加进 desktop profile 的 bundles 后，桌面端用 DeepSeek 模型一发请求就 400 `INVALID_REQUEST`，
+  `Invalid schema for function 'star_resources': at '/type': {"type":"string",...} is not valid under any of the schemas listed in the 'anyOf' keyword`。
+- 根因：0.4.x 的模型路由对工具的参数 schema 做严格校验；插件里 13 个工具把参数字段直接平铺在 `parameters: { type:'object', additionalProperties:false, url:{...}, ... }` 下，
+  **没有 `properties: { ... }` 包裹** → 顶层出现 `"url": {...}` 这种非法关键字 → 每次模型调用都会被供应商拒绝（表现得像插件把桌面端弄崩）。
+- 修复：把 13 个工具的字段全部包进 `properties: { ... }`（`index.mjs`）。
+- 隔离验证：复制 `profiles/headless` 为临时 `startest`，挂上 dsh-star-browser，用桌面端内核 CLI 跑一行任务 → 返回 `{"type":"text","text":"ok"}` + `{"type":"final",...}`，不再有 INVALID_REQUEST。
+- 修好后已把 `dsh-star-browser` 重新加回 `profiles\desktop\package.json` 的 `dsh.profile.bundles`（热加载立即生效）；
+  `star_browser_status` 实测返回正常，15 个 star_* 工具（含 star_resources / star_download / star_eval / star_net）恢复可用。
+- 回归提醒：以后改工具参数，一定写成 `parameters: { type: 'object', properties: { ... }, additionalProperties: false }`；改完先在隔离 profile 里跑一次真任务验证。
