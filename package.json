@@ -1,6 +1,6 @@
 {
   "name": "dsh-star-browser",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "独立 Edge 管家 + DSH 插件：多 session 隔离的浏览器基座，抖音/网页抓取等业务作为租户按 sessionId 路由，不抢页、不泄漏、抗编号漂移。",
   "type": "module",
   "main": "index.mjs",
@@ -31,6 +31,7 @@
     "postinstall": "node scripts/postinstall.mjs"
   },
   "dependencies": {
+    "patchright": "^1.66.1",
     "playwright-core": "^1.63.0"
   },
   "engines": {

@@ -265,3 +265,20 @@ cd <源码目录> && npm link
 ## License
 
 MIT
+
+## 2026-12-30 隐身/后台改造（Patchright + 隐藏桌面）
+
+- **反检测驱动**：`host.mjs` 改用 [patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright)（Playwright 的反检测分支）的 `launchPersistentContext` 自己拉起 Edge（`channel: msedge`）。
+  旧的「自己 spawn Edge + `connectOverCDP`」会绕过 patchright 的补丁（官方文档明确说明），已废弃。
+  实测：`navigator.webdriver=false`、UA 不带 Headless、Runtime.enable 泄漏检测为 false、sannysoft 全部通过。
+- **不抢桌面**：有头 Edge 跑在隐藏的 Win32 桌面 `FxBrowse` 上（`bin/fx-desk-launcher.exe`，源码 `desk-launcher.cs`）。
+  窗口不出现在用户屏幕、不进任务栏、不抢焦点；指纹仍是真实有头浏览器（无头模式的 UA 是 HeadlessChrome，容易被识破）。
+  启动链：登录任务 `dsh-star-browser-autostart` → `start-host-hidden.vbs` → `start-host.ps1`（守护循环）→ `fx-desk-launcher.exe FxBrowse node.exe host.mjs` → host 拉起 Edge。
+- **登录持久**：沿用原来的独立 profile 目录（`<包根>/profile` 或 `data/profile`），一次登录长期有效。
+  需要看见窗口手动登录时：在 `data\` 下建 `stop-host.flag`（让守护退出）→ 停掉 host → 用可见桌面起一次：`$env:STAR_BROWSER_DESKTOP='default'; node bin\launch-session1.mjs --headed`（或在登录用户会话里手动 `STAR_BROWSER_HEADLESS=0 node host.mjs`，前提是没有 stop flag）。
+- **去掉 `--no-sandbox` 提示条**：`chromiumSandbox: true`。之前 Edge 顶部那条「你使用的是不受支持的命令行标志: --no-sandbox」是 Playwright 默认参数引起的，已消除。
+- **新增工具**（DSH 插件 `index.mjs`）：`star_resources`（列当前页资源 URL）、`star_download`（带登录态下载任意资源到本地）、`star_eval`（页面内执行 JS）、`star_net`（看 XHR/fetch 接口响应）。
+  对应 host 新增 op：`resources` / `download`。默认下载目录 `<data>/downloads`（env `STAR_BROWSER_DOWNLOAD_DIR`）。
+- **注意**：不再监听 CDP 9227（patchright 用 pipe 驱动它自己 launch 的浏览器）。所有能力走 host 的 HTTP 端口 9443（`/rpc`）。原先直连 9227 的脚本需改为调用 9443 或改用插件工具。
+- **关闭管家**：`POST http://127.0.0.1:9443/rpc {"op":"quit"}` 关闭浏览器；随后守护会重新拉起（如果要彻底停：在 `<data>` 下建 `stop-host.flag` 再 quit）。
+- 备份：`Fan_xing\backup\star-browser-stealth-20261230\`。

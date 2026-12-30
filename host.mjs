@@ -2,7 +2,7 @@
 // 繁星独立浏览器管家 (Star Browser Host) · v2 Session 隔离版
 // 运行位置: 登录用户的桌面会话 —— 由 `star-browser` CLI（bin/cli.mjs）或
 //           DSH 插件的 bin/launch-session1.mjs 经计划任务注入拉起
-// 职责: 用 playwright-core 管理一个独立 Edge 实例 (独立 user-data-dir,
+// 职责: 用 patchright 管理一个独立 Edge 实例 (独立 user-data-dir,
 //       与主人日常 Edge 完全隔离), 对外提供 localhost HTTP JSON API。
 //
 // v2 相对 v1 的变化（2026-10-21）:
@@ -21,14 +21,12 @@
 //      <包根>/data/（并自动继承老布局的 profile, 不丢登录态）;
 //      Edge 路径由 lib/edge.mjs 自适应探测（env → 常见安装位置 → PATH）。
 //
-// ⚠️ 以下两段逻辑是踩坑换来的, 严禁改动:
-//   A. 起浏览器 = spawn Edge(detached) + 轮询 CDP + connectOverCDP。
-//      不能退回 chromium.launchPersistentContext —— 它会等"完全就绪", 实测
-//      Edge 已起来、CDP 也监听了它仍等不到, 挂满 180s 超时后反手把刚起来的
-//      Edge 杀掉。spawn 出来的进程不归 Playwright 托管, 它关不到。
-//   B. attach 来的浏览器（connectOverCDP）绝不 close: Playwright 对 CDP 连接
-//      执行 browser.close()/context.close() 等于发 Browser.close, 会把主人的
-//      浏览器整个关掉。只丢引用。
+// 2026-12-30 改版: 浏览器由 patchright 的 launchPersistentContext 自己拉起
+//   （旧的 spawn Edge + connectOverCDP 会绕过 patchright 的反检测补丁）。
+//   · 有头模式（HEADLESS=0）跑在隐藏桌面 FxBrowse 上（见 bin/fx-desk-launcher.exe），
+//     不占主人屏幕/不抢焦点，又保留有头的真实指纹（无头 UA 是 HeadlessChrome）。
+//   · chromiumSandbox: true —— 否则 Edge 会弹「不受支持的命令行标志 --no-sandbox」提示条。
+//   · 登录态照旧存在独立 profile 目录（PROFILE）里，一次登录长期有效。
 // ============================================================
 import http from 'node:http';
 import fs from 'node:fs';
@@ -57,18 +55,38 @@ import {
   NET_TOTAL_BODY_MAX,
   WATCHDOG_MS,
   EVAL_TIMEOUT_MS,
+  DOWNLOAD_DIR,
+  PROXY,
+  TIMEZONE_ID,
+  LOCALE,
+  HUMANIZE,
+  STATE_BACKUP_DIR,
+  STORAGE_STATE_IMPORT,
+  CONFIG_FILE,
   ensureDirs,
 } from './lib/config.mjs';
 import { findEdge } from './lib/edge.mjs';
 
 const require = createRequire(import.meta.url);
-// 依赖就近解析: 包根 node_modules 里有 playwright-core
-const { chromium } = require('playwright-core');
+// 依赖就近解析: 包根 node_modules 里有 patchright
+// patchright = 打过硬核反检测补丁的 Playwright：
+//   · 不用 Runtime.enable（最大的自动化泄漏点）· 关掉 Console API 泄漏
+//   · 改过默认启动参数（不落 --enable-automation 之类的把柄）
+// 注意：必须由 patchright 自己 launchPersistentContext；
+//       connectOverCDP 会绕过这些补丁（官方文档明确写了）。
+const { chromium } = require('patchright');
 
 const DEFAULT_SESSION = 'default';
 
 // 数据目录（profile / shots / 日志）首次启动时自动建
 ensureDirs();
+// 日志轮转：启动时超过 2MB 就把旧日志挪成 host.log.1（只保留一份旧的）
+try {
+  if (fs.existsSync(LOG) && fs.statSync(LOG).size > 2 * 1024 * 1024) {
+    try { if (fs.existsSync(LOG + '.1')) fs.unlinkSync(LOG + '.1'); } catch {}
+    fs.renameSync(LOG, LOG + '.1');
+  }
+} catch {}
 
 function log(...args) {
   const line = `[${new Date().toISOString()}] ${args.join(' ')}`;
@@ -78,6 +96,9 @@ function log(...args) {
 
 // 进程级空闲退出（默认关闭）
 let lastActivity = Date.now();
+// 最近一次真正要用页面的 rpc 时刻（探活/status 不算），仅作诊断用。
+// 看门狗现在一律不复活浏览器：主人关掉窗口就别再弹回去。
+let lastRpcAt = 0;
 const idleTimer = setInterval(() => {
   if (IDLE_MS > 0 && Date.now() - lastActivity > IDLE_MS) {
     log('idle for ' + (IDLE_MS / 60000) + 'min, auto-quitting');
@@ -103,6 +124,105 @@ const creating = new Map();
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// ------------------------------------------------------------
+// 拟人化输入（2026-12-30 第二轮）
+//   · 鼠标：贝塞尔曲线轨迹 + 随机停留；点击前先移到元素随机点
+//   · 打字：逐字 + 随机间隔 + 偶尔停顿（长文本自动加速）
+//   · 滚动：分几段 wheel + 惯性递减 + 随机延迟
+//   HUMANIZE=false / STAR_BROWSER_HUMANIZE=0 可整体关掉，退回原来的瞬移式操作。
+// ------------------------------------------------------------
+const rnd = (a, b) => a + Math.random() * (b - a);
+const wait = (ms) => sleep(Math.max(0, Math.round(ms)));
+const mousePos = new WeakMap(); // page -> 鼠标最后停在哪（视口坐标）
+
+function maskProxy(p) {
+  try {
+    const u = new URL(String(p));
+    if (u.username) u.username = '***';
+    if (u.password) u.password = '***';
+    return u.toString();
+  } catch { return String(p).replace(/\/\/[^@/]*@/, '//***@'); }
+}
+
+function bezierPoint(a, b, c, d, t) {
+  const u = 1 - t;
+  return u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * c + t * t * t * d;
+}
+
+async function humanMove(page, x, y) {
+  let cur = mousePos.get(page);
+  if (!cur) {
+    const vp = (() => { try { return page.viewportSize(); } catch { return null; } })() || { width: 1366, height: 768 };
+    cur = { x: rnd(vp.width * 0.25, vp.width * 0.75), y: rnd(vp.height * 0.2, vp.height * 0.55) };
+    await page.mouse.move(cur.x, cur.y).catch(() => {});
+  }
+  const dx = x - cur.x, dy = y - cur.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 2) { await page.mouse.move(x, y).catch(() => {}); mousePos.set(page, { x, y }); return; }
+  // 两个控制点：沿弦 1/3、2/3 处，再向法线方向偏一点 → 自然的弧线
+  const nx = -dy / dist, ny = dx / dist;
+  const bend = Math.min(dist * 0.22, 140) * rnd(0.35, 1) * (Math.random() < 0.5 ? -1 : 1);
+  const p1 = { x: cur.x + dx * rnd(0.2, 0.4) + nx * bend, y: cur.y + dy * rnd(0.2, 0.4) + ny * bend };
+  const p2 = { x: cur.x + dx * rnd(0.6, 0.8) + nx * bend * rnd(0.3, 0.8), y: cur.y + dy * rnd(0.6, 0.8) + ny * bend * rnd(0.3, 0.8) };
+  const steps = Math.max(10, Math.min(52, Math.round(dist / 16) + Math.floor(rnd(0, 5))));
+  for (let k = 1; k <= steps; k++) {
+    const t = k / steps;
+    const e = t * t * (3 - 2 * t); // ease-in-out
+    const px = bezierPoint(cur.x, p1.x, p2.x, x, e) + rnd(-0.6, 0.6);
+    const py = bezierPoint(cur.y, p1.y, p2.y, y, e) + rnd(-0.6, 0.6);
+    await page.mouse.move(px, py).catch(() => {});
+    await wait(rnd(6, 20));
+  }
+  await page.mouse.move(x, y).catch(() => {});
+  mousePos.set(page, { x, y });
+}
+
+/** 拟人点击：滚到可见 → 取 box → 鼠标沿曲线走到盒子里的随机点 → 按住一会儿再松 */
+async function humanClickLocator(page, loc) {
+  await loc.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
+  const box = await loc.boundingBox().catch(() => null);
+  if (!box || box.width < 3 || box.height < 3) {
+    // 不可见/零尺寸 → 交回 Playwright 原逻辑（它会给出可解释的错误，type 分支会接住它）
+    await loc.click({ timeout: 8000 });
+    return;
+  }
+  const x = box.x + box.width * rnd(0.34, 0.66);
+  const y = box.y + box.height * rnd(0.34, 0.66);
+  await humanMove(page, x, y);
+  await wait(rnd(60, 190));
+  await page.mouse.down();
+  await wait(rnd(50, 130));
+  await page.mouse.up();
+  mousePos.set(page, { x, y });
+}
+
+/** 拟人打字：逐字 + 随机间隔 + 偶尔停顿；长文本自动加速 */
+async function humanType(page, text) {
+  const t = String(text ?? '');
+  if (!t) return;
+  const fast = t.length > 140;
+  for (const ch of t) {
+    await page.keyboard.type(ch);
+    if (fast) { await wait(rnd(6, 22)); continue; }
+    await wait(rnd(35, 130));
+    if (Math.random() < 0.07) await wait(rnd(120, 360)); // 偶尔走神/换词
+    if (ch === ' ' && Math.random() < 0.3) await wait(rnd(40, 120));
+  }
+}
+
+/** 拟人滚动：把总距离拆成几段 wheel，越滚越少（惯性感）+ 随机停顿 */
+async function humanWheel(page, dy) {
+  const total = Math.abs(dy);
+  const sign = dy >= 0 ? 1 : -1;
+  let left = total;
+  while (left > 1) {
+    const part = Math.min(left, Math.max(30, Math.round(left * rnd(0.25, 0.45))));
+    await page.mouse.wheel(0, sign * part).catch(() => {});
+    left -= part;
+    await wait(rnd(35, 110));
+  }
+}
+
 let ensurePromise = null;
 async function ensureBrowser() {
   // in-flight 锁：两个请求同时进来不能各 launch 一次（后一个会因 profile 被占超时，
@@ -126,62 +246,54 @@ async function rawEnsureBrowser() {
       context = null; attachedBrowser = null;
     }
   }
-  log('launching standalone Edge (headless=' + HEADLESS + ', profile=' + PROFILE + ')');
-  // 先看 CDP 端口有没有活着的浏览器。有就直接接上，别再开第二个——
-  // 同一个 user-data-dir 再开会 Edge 判成「已在已有会话中打开」然后立刻退出。
-  try {
-    const probe = await fetch(CDP_ENDPOINT + '/json/version', { signal: AbortSignal.timeout(2000) });
-    if (probe.ok) {
-      const info = await probe.json();
-      log('found live CDP at ' + CDP_ENDPOINT + ' (' + info.Browser + '), attaching');
-      const existing = await chromium.connectOverCDP(CDP_ENDPOINT, { timeout: 15000 });
-      attachedBrowser = existing; // 保留引用，退出时只断开不关闭
-      context = existing.contexts()[0] || await existing.newContext();
-      if (context.pages().filter((p) => !p.isClosed()).length === 0) await context.newPage().catch(() => {});
-      log('attached to running Edge, pages=' + context.pages().length);
-      await dropOrphanBlanks();
-      return;
-    }
-  } catch (e) {
-    log('no live CDP at ' + CDP_ENDPOINT + ' (' + String(e.message || e).split('\n')[0] + '), launching a new one');
-  }
-  // ⚠️ A 段：自己 spawn Edge，再用 CDP 接上（不要改回 launchPersistentContext）
+  log('launching Edge via patchright (headless=' + HEADLESS + ', profile=' + PROFILE +
+    (PROXY ? ', proxy=' + maskProxy(PROXY) : '') +
+    (TIMEZONE_ID ? ', tz=' + TIMEZONE_ID : '') +
+    (LOCALE ? ', locale=' + LOCALE : '') +
+    ', humanize=' + HUMANIZE + ')');
+  // 2026-12-30 起：改由 patchright 的 launchPersistentContext 自己拉起 Edge。
+  // 旧的「自己 spawn Edge + playwright connectOverCDP」会绕过 patchright 的补丁。
+  // 启动方式没变：依然是独立 user-data-dir 的 Edge，登录态保存在 PROFILE 里。
   const args = [
-    '--user-data-dir=' + PROFILE,
-    '--remote-debugging-port=' + CDP_PORT,
-    '--remote-debugging-address=127.0.0.1',
     '--no-first-run',
     '--no-default-browser-check',
-    '--disable-blink-features=AutomationControlled',
     '--start-maximized',
     '--mute-audio',
     '--autoplay-policy=user-gesture-required',
-    '--no-proxy-server',
     '--disable-background-networking',
   ];
+  // 代理：配了才走（--proxy-server），没配继续 --no-proxy-server（绕开系统里那个可能死掉的代理）
+  if (PROXY) {
+    args.push('--proxy-server=' + PROXY);
+    args.push('--proxy-bypass-list=localhost;127.0.0.1;[::1]');
+  } else {
+    args.push('--no-proxy-server');
+  }
   if (HEADLESS) args.push('--headless=new');
   const edgeExe = findEdge(); // env → 常见安装位置 → PATH，找不到会抛一条能照着做的错误
-  const child = spawn(edgeExe, args, { detached: true, stdio: 'ignore' });
-  child.on('error', (e) => log('edge spawn error:', e.message));
-  child.unref();
-  spawnedEdgePid = child.pid || null;
-  log('spawned Edge pid=' + child.pid + ' (' + edgeExe + '), waiting for CDP at ' + CDP_ENDPOINT);
-  let version = null;
-  const deadline = Date.now() + CDP_WAIT_MS;
-  while (Date.now() < deadline) {
-    await sleep(500);
-    try {
-      const probe = await fetch(CDP_ENDPOINT + '/json/version', { signal: AbortSignal.timeout(2000) });
-      if (probe.ok) { version = await probe.json(); break; }
-    } catch { /* 还没起来 */ }
+  const launchOpts = {
+    channel: process.env.STAR_BROWSER_CHANNEL || 'msedge',
+    headless: HEADLESS,
+    viewport: null,
+    chromiumSandbox: true, // 不加 --no-sandbox：否则 Edge 会弹「不受支持的命令行标志」提示条
+    timeout: CDP_WAIT_MS,
+    args,
+  };
+  // 时区 / 语言跟代理出口对齐（不配就跟随系统真值）
+  if (TIMEZONE_ID) launchOpts.timezoneId = TIMEZONE_ID;
+  if (LOCALE) launchOpts.locale = LOCALE;
+  // 登录态恢复：pending 文件存在 → 这次启动载入，成功后就删掉（一次性）
+  const pendingState = fs.existsSync(STORAGE_STATE_IMPORT) ? STORAGE_STATE_IMPORT : '';
+  if (pendingState) launchOpts.storageState = pendingState;
+  const ctx = await chromium.launchPersistentContext(PROFILE, launchOpts);
+  if (pendingState) {
+    try { fs.unlinkSync(pendingState); log('storage state restore: pending file consumed'); } catch {}
   }
-  if (!version) throw new Error('Edge 已启动但 ' + Math.round(CDP_WAIT_MS / 1000) + ' 秒内没等到 CDP 端点，放弃这一次');
-  log('CDP ready (' + version.Browser + '), connecting');
-  const launched = await chromium.connectOverCDP(CDP_ENDPOINT, { timeout: 20_000 });
-  attachedBrowser = launched; // 同上：断开时只丢引用，绝不 close
-  context = launched.contexts()[0] || await launched.newContext();
-  if (context.pages().filter((p) => !p.isClosed()).length === 0) await context.newPage().catch(() => {});
-  log('Edge ready (spawned by host), pages=' + context.pages().length);
+  attachedBrowser = null;  // 自己的 context，quit 时真 close
+  spawnedEdgePid = null;
+  context = ctx;
+  if (ctx.pages().filter((p) => !p.isClosed()).length === 0) await ctx.newPage().catch(() => {});
+  log('Edge ready (patchright persistent, channel=' + (process.env.STAR_BROWSER_CHANNEL || 'msedge') + '), pages=' + ctx.pages().length + ' exe=' + edgeExe);
 }
 
 // 启动/接管时清掉没人认领的空白页（v1 每次重启都留一堆 about:blank 的来源）
@@ -310,6 +422,7 @@ function attachNet(sess, page) {
 // ============================================================
 const sseClients = new Set();
 const domCdpByPage = new WeakMap();
+const domWatchState = new WeakMap(); // page -> 上次注入结果（避免 'already' 刷屏日志）
 
 function broadcastSse(obj) {
   const line = 'data: ' + JSON.stringify(obj) + '\n\n';
@@ -343,22 +456,23 @@ const INJECT_DOM_WATCHER = `(() => {
     } catch (e) {}
     return false;
   };
-  // 会话行：未读数字、最后一条消息预览、时间戳，任何一个变了都算「有新消息」。
-  // 这一路是必需的 —— 聊天窗只渲染当前打开的那个会话，别人在别的会话发消息，
-  // 消息气泡根本不在 DOM 里，只有会话列表会动。
-  const inConvRow = (node) => {
+  // 判据（2026-10-22 收紧）：只认两件事 —— 新增的消息气泡、未读角标变化。
+  // 之前把「会话行里任何节点/文本变化」都算新消息，结果抖音自己刷新时间戳
+  // （「刚刚」→「3分钟前」）、换表情图、更新预览都会触发，实测 20 秒叫 6 次。
+  // 别的会话来消息时，未读数角标会变，这一路仍然保留。
+  const isUnreadBadge = (node) => {
     let el = node && node.nodeType === 1 ? node : (node && node.parentElement);
     if (!el || !el.closest) return false;
-    try { return !!el.closest('[data-e2e="conversation-item"]'); } catch (e) { return false; }
+    try { return !!el.closest('[class*="badge"],[class*="Badge"]'); } catch (e) { return false; }
   };
   const onMut = (muts) => {
     let n = 0;
     for (const m of muts) {
-      if (m.type === 'characterData') { if (inConvRow(m.target)) n++; continue; }
+      if (m.type === 'characterData') { if (isUnreadBadge(m.target)) n++; continue; }
       if (!m.addedNodes) continue;
       for (const node of m.addedNodes) {
         if (looksLikeMsg(node)) n++;
-        else if (inConvRow(node)) n++;
+        else if (isUnreadBadge(node)) n++;
       }
     }
     if (!n) return;
@@ -398,7 +512,7 @@ async function attachDomWatcher(page) {
     }
     const r = await cdp.send('Runtime.evaluate', { expression: INJECT_DOM_WATCHER, returnByValue: true }).catch(() => null);
     const state = r && r.result ? r.result.value : '(no value)';
-    log('dom watcher inject -> ' + state);
+    if (domWatchState.get(page) !== state) { domWatchState.set(page, state); log('dom watcher inject -> ' + state); }
   } catch (e) {
     log('dom watcher failed: ' + ((e && e.message) || e));
   }
@@ -464,6 +578,7 @@ reapTimer.unref();
 // ------------------------------------------------------------
 let watchdogBusy = false;
 let cdpMisses = 0;
+let browserGoneLogged = false;
 
 async function watchdogTick() {
   if (watchdogBusy) return;
@@ -473,35 +588,27 @@ async function watchdogTick() {
     if (context) {
       try { context.pages(); alive = true; } catch { alive = false; }
     }
-    if (alive) {
-      try {
-        const r = await fetch(CDP_ENDPOINT + '/json/version', { signal: AbortSignal.timeout(3000) });
-        alive = r.ok;
-      } catch { alive = false; }
-    }
-    if (alive) { cdpMisses = 0; return; }
+    if (alive) { cdpMisses = 0; if (browserGoneLogged) browserGoneLogged = false; return; }
 
-    cdpMisses++;
-    if (cdpMisses < 2) {
-      log('watchdog: browser not answering (' + cdpMisses + '/2), will re-check next round');
-      return;
-    }
+    // 浏览器没了 = 主人自己把窗口关了（也可能是崩了）。一律不自愈：
+    // 关掉就是关掉，别再把窗口弹回去。真要用的时候，下一个页面级请求
+    // 会走 ensureBrowser 按需开一个新的。
     cdpMisses = 0;
-    log('watchdog: browser is dead, dropping ' + sessions.size + ' session(s) and relaunching');
+    if (!browserGoneLogged) {
+      log('watchdog: browser gone -> staying closed (will launch again on next request)');
+      browserGoneLogged = true;
+    }
     for (const [, s] of sessions) {
       try { if (s.page && !s.page.isClosed()) await s.page.close(); } catch {}
     }
     sessions.clear();
-    // 自己 spawn 的 Edge 如果还赖在 profile 上，新 Edge 会被它转交然后自己退出。
-    // attach 来的（attachedBrowser）不碰，那可能是用户/别的插件起的。
-    if (spawnedEdgePid && !attachedBrowser) {
-      try { process.kill(spawnedEdgePid); log('watchdog: killed stale edge pid=' + spawnedEdgePid); } catch {}
-    }
+    // 自己 spawn 的 Edge 如果还赖在 profile 上（半死状态），顺手清掉，
+    // 免得下次开新窗口时被它转交然后自己退出。attach 来的不碰。
+    if (!attachedBrowser && context) { try { await context.close(); } catch {} }
     context = null;
     attachedBrowser = null;
     spawnedEdgePid = null;
-    await ensureBrowser();
-    log('watchdog: relaunched, pages=' + countPages());
+    return;
   } catch (e) {
     log('watchdog error:', (e && e.message) || String(e));
   } finally {
@@ -658,14 +765,14 @@ async function clickTarget(page, sess, { i, selector }) {
   if (selector) {
     const loc = page.locator(selector).first();
     await loc.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
-    await loc.click({ timeout: 8000 });
+    if (HUMANIZE) await humanClickLocator(page, loc); else await loc.click({ timeout: 8000 });
     return { via: 'selector' };
   }
   const byIndex = page.locator('[data-star-i="' + i + '"]').first();
   const count = await byIndex.count().catch(() => 0);
   if (count > 0) {
     await byIndex.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
-    await byIndex.click({ timeout: 8000 });
+    if (HUMANIZE) await humanClickLocator(page, byIndex); else await byIndex.click({ timeout: 8000 });
     return { via: 'index' };
   }
   // 编号漂移：用快照时记下的指纹在页面里找
@@ -675,7 +782,7 @@ async function clickTarget(page, sess, { i, selector }) {
   if (!hit || hit.hits !== 1) return { gone: true, hits: hit ? hit.hits : 0 };
   const loc = page.locator('[data-star-relocate="1"]').first();
   await loc.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
-  await loc.click({ timeout: 8000 });
+  if (HUMANIZE) await humanClickLocator(page, loc); else await loc.click({ timeout: 8000 });
   await page.evaluate(() => {
     const e = document.querySelector('[data-star-relocate]');
     if (e) e.removeAttribute('data-star-relocate');
@@ -884,6 +991,71 @@ const server = http.createServer(async (req, res) => {
       return send(200, { ok: true, sessions: list });
     }
 
+    // 当前生效的配置（改了 browser-config.json 要 quit 重启才会变）
+    if (op === 'config') {
+      return send(200, {
+        ok: true,
+        headless: HEADLESS,
+        proxy: PROXY ? maskProxy(PROXY) : '',
+        timezone: TIMEZONE_ID || '(system)',
+        locale: LOCALE || '(system)',
+        humanize: HUMANIZE,
+        profile: PROFILE,
+        downloadDir: DOWNLOAD_DIR,
+        stateBackupDir: STATE_BACKUP_DIR,
+        pendingState: fs.existsSync(STORAGE_STATE_IMPORT),
+        configFile: CONFIG_FILE,
+      });
+    }
+
+    // 登出态导出：把当前 cookies + localStorage(+IndexedDB) 存成一个 storage state 文件
+    if (op === 'export_state') {
+      try { await ensureBrowser(); } catch (e) { return send(503, { ok: false, error: 'browser not available: ' + (e.message || e) }); }
+      if (!context) return send(503, { ok: false, error: 'no browser context' });
+      const dir = rpc.outDir ? path.resolve(String(rpc.outDir)) : STATE_BACKUP_DIR;
+      fs.mkdirSync(dir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const name = rpc.filename ? String(rpc.filename) : ('storage-state-' + stamp + '.json');
+      const out = path.join(dir, name);
+      let usedIdb = true;
+      try { await context.storageState({ path: out, indexedDB: true }); }
+      catch { usedIdb = false; await context.storageState({ path: out }); }
+      let cookies = 0, origins = 0, bytes = 0;
+      try {
+        const j = JSON.parse(fs.readFileSync(out, 'utf8'));
+        cookies = (j.cookies || []).length; origins = (j.origins || []).length; bytes = fs.statSync(out).size;
+      } catch {}
+      log('export_state: ' + out + ' (cookies=' + cookies + ', origins=' + origins + ', indexedDB=' + usedIdb + ')');
+      return send(200, { ok: true, path: out, cookies, origins, bytes, indexedDB: usedIdb });
+    }
+
+    // 登录态恢复：把 state 文件排队成「下次启动载入」——调 quit 后守护重拉即生效（一次性）
+    if (op === 'import_state') {
+      const p = rpc.path ? path.resolve(String(rpc.path)) : '';
+      if (!p || !fs.existsSync(p)) return send(400, { ok: false, error: 'path required (existing storage state json)' });
+      let st;
+      try { st = JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { return send(400, { ok: false, error: 'invalid json: ' + e.message }); }
+      if (!Array.isArray(st.cookies) && !Array.isArray(st.origins)) return send(400, { ok: false, error: 'not a storage state file (need cookies/origins)' });
+      fs.mkdirSync(path.dirname(STORAGE_STATE_IMPORT), { recursive: true });
+      fs.copyFileSync(p, STORAGE_STATE_IMPORT);
+      return send(200, {
+        ok: true, queued: true, cookies: (st.cookies || []).length, origins: (st.origins || []).length,
+        note: '已排队。调 quit 让管家重启后载入（一次性）；载入后 pending 文件会被删掉。',
+      });
+    }
+
+    // 出口 IP 自检（走浏览器同一个网络上下文：有代理就是代理出口）
+    if (op === 'egress') {
+      try { await ensureBrowser(); } catch (e) { return send(503, { ok: false, error: 'browser not available: ' + (e.message || e) }); }
+      try {
+        const r = await context.request.get('https://api.ipify.org?format=json', { timeout: 15000, failOnStatusCode: false });
+        const text = await r.text();
+        return send(200, { ok: true, status: r.status(), body: text.slice(0, 500) });
+      } catch (e) {
+        return send(502, { ok: false, error: 'egress check failed: ' + String((e && e.message) || e).split('\n')[0] });
+      }
+    }
+
     if (op === 'closesession') {
       const s = sessions.get(sid);
       if (!s) return send(200, { ok: true, closed: false, reason: 'no such session' });
@@ -944,6 +1116,9 @@ const server = http.createServer(async (req, res) => {
 
     // ---- 需要页面的 op ----
     await ensureBrowser();
+    // 只有「真的要页面」的请求才算在用浏览器（探活/status 不算），
+    // 看门狗据此判断该不该自愈 —— 见 watchdogTick。
+    lastRpcAt = Date.now();
     const sess = await getSession(sid, true);
     if (!sess || !sess.page) return send(500, { ok: false, error: 'no page for session ' + sid });
     // 上一轮 eval 把页面卡过 → 先自愈（reload，不行就换新页）
@@ -977,6 +1152,77 @@ const server = http.createServer(async (req, res) => {
           await sleep(400);
           attachDomWatcher(page).catch(() => {});
           return send(200, { ok: true, sessionId: sid, ...(await snapshotOf(page, sess)) });
+        }
+        case 'resources': {
+          // 列出当前页面上的资源（网络请求 + 图片/音视频/链接/iframe），供挑着下载
+          const list = await page.evaluate(() => {
+            const out = [];
+            const seen = new Set();
+            const push = (url, type, extra) => {
+              if (!url || seen.has(url)) return;
+              if (!/^(https?:|blob:|data:)/i.test(String(url))) return;
+              seen.add(url);
+              out.push({ url: String(url), type, ...(extra || {}) });
+            };
+            try {
+              for (const e of performance.getEntriesByType('resource')) {
+                push(e.name, e.initiatorType || 'resource', { size: Math.round(e.transferSize || e.decodedBodySize || 0) });
+              }
+            } catch {}
+            try {
+              for (const el of document.querySelectorAll('img')) push(el.currentSrc || el.src, 'img', { w: el.naturalWidth, h: el.naturalHeight, alt: (el.alt || '').slice(0, 60) });
+              for (const el of document.querySelectorAll('video,audio')) {
+                push(el.currentSrc || el.src, el.tagName.toLowerCase());
+                for (const s of el.querySelectorAll('source')) push(s.src, 'source');
+              }
+              for (const el of document.querySelectorAll('a[href]')) push(el.href, 'link', { text: (el.innerText || '').trim().slice(0, 60) });
+              for (const el of document.querySelectorAll('iframe')) push(el.src, 'iframe');
+            } catch {}
+            return out;
+          });
+          const typeFilter = rpc.type ? String(rpc.type).toLowerCase() : '';
+          let items = list;
+          if (typeFilter) items = items.filter((x) => String(x.type || '').toLowerCase().includes(typeFilter));
+          if (rpc.urlFilter) items = items.filter((x) => x.url.includes(String(rpc.urlFilter)));
+          const limit = Math.min(Math.max(Number(rpc.limit) || 120, 1), 500);
+          return send(200, { ok: true, sessionId: sid, total: items.length, items: items.slice(0, limit) });
+        }
+        case 'download': {
+          // 按 URL 下载资源到本地（走 context.request，带着这个 profile 的登录态）
+          if (!rpc.url) return send(400, { ok: false, error: 'url required' });
+          const url = String(rpc.url);
+          if (!/^https?:\/\//i.test(url) && !/^data:/i.test(url)) return send(400, { ok: false, error: 'only http(s) or data: url allowed' });
+          let resp;
+          try {
+            resp = await context.request.get(url, { timeout: rpc.timeout || 120000, failOnStatusCode: false, headers: rpc.headers || {} });
+          } catch (e) {
+            return send(502, { ok: false, error: 'download failed: ' + String((e && e.message) || e).split('\n')[0] });
+          }
+          const status = resp.status();
+          if (status >= 400) return send(502, { ok: false, error: 'HTTP ' + status, status });
+          const body = await resp.body();
+          const maxBytes = Math.min(Math.max(Number(rpc.maxBytes) || 300 * 1024 * 1024, 1), 1024 * 1024 * 1024);
+          if (body.length > maxBytes) return send(413, { ok: false, error: 'file too large: ' + body.length + ' bytes (max ' + maxBytes + ')' });
+          const cd = resp.headers()['content-disposition'] || '';
+          let name = '';
+          const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
+          if (m) { try { name = decodeURIComponent(m[1]); } catch { name = m[1]; } }
+          if (!name) {
+            try { const u = new URL(url); name = decodeURIComponent(path.basename(u.pathname)) || ''; } catch {}
+          }
+          if (rpc.filename) name = String(rpc.filename);
+          name = String(name || ('res-' + Date.now())).replace(/[\\/:*?"<>|\r\n]/g, '_').slice(0, 150);
+          if (!/\.[a-z0-9]{1,8}$/i.test(name)) {
+            const ct = String(resp.headers()['content-type'] || '').split(';')[0];
+            const extMap = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif', 'video/mp4': '.mp4', 'audio/mpeg': '.mp3', 'application/pdf': '.pdf', 'application/json': '.json', 'text/html': '.html' };
+            name += extMap[ct] || '';
+          }
+          const dir = rpc.outDir ? path.resolve(String(rpc.outDir)) : DOWNLOAD_DIR;
+          fs.mkdirSync(dir, { recursive: true });
+          let out = path.join(dir, name);
+          if (!rpc.overwrite && fs.existsSync(out)) out = path.join(dir, Date.now().toString(36) + '_' + name);
+          fs.writeFileSync(out, body);
+          return send(200, { ok: true, sessionId: sid, path: out, bytes: body.length, status, contentType: resp.headers()['content-type'] || '' });
         }
         case 'snapshot': {
           const snap = await snapshotOf(page, sess);
@@ -1047,13 +1293,17 @@ const server = http.createServer(async (req, res) => {
           // 这时候退化成 JS focus —— 键盘事件照样能进去，不必要求可见。
           let viaClick = true;
           try {
-            await loc.click({ timeout: 5000 });
+            if (HUMANIZE) await humanClickLocator(page, loc); else await loc.click({ timeout: 5000 });
           } catch (e) {
             viaClick = false;
             await loc.evaluate((el) => { try { el.focus(); } catch {} }).catch(() => {});
             await sleep(150);
           }
-          if (rpc.replace) await loc.fill(rpc.text);
+          if (HUMANIZE) {
+            // 拟人：replace 先清空（fill('') 会触发正常的 input 事件），再逐字敲
+            if (rpc.replace) await loc.fill('');
+            await humanType(page, rpc.text);
+          } else if (rpc.replace) await loc.fill(rpc.text);
           else await loc.pressSequentially(rpc.text, { delay: 8 });
           return send(200, { ok: true, focusedBy: viaClick ? 'click' : 'js' });
         }
@@ -1067,7 +1317,10 @@ const server = http.createServer(async (req, res) => {
           const d = rpc.direction || 'down';
           if (d === 'top') await page.evaluate(() => window.scrollTo(0, 0));
           else if (d === 'bottom') await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-          else await page.mouse.wheel(0, (rpc.amount || 600) * (d === 'up' ? -1 : 1));
+          else {
+            const dy = (rpc.amount || 600) * (d === 'up' ? -1 : 1);
+            if (HUMANIZE) await humanWheel(page, dy); else await page.mouse.wheel(0, dy);
+          }
           await sleep(250);
           return send(200, { ok: true });
         }
@@ -1205,8 +1458,8 @@ try {
 server.listen(PORT, '127.0.0.1', async () => {
   log('star-browser host v2 listening on http://127.0.0.1:' + PORT +
     ' (headless=' + HEADLESS + ', sessionIdle=' + Math.round(SESSION_IDLE_MS / 1000) + 's)');
-  try { await ensureBrowser(); await dropOrphanBlanks(); log('browser ready at startup'); }
-  catch (e) { log('startup ensureBrowser failed: ' + e.message); }
+  // 懒启动：管家常驻但不主动开浏览器窗口，第一次真的要用（有页面级 rpc）时才开。
+  log('startup: lazy mode, browser will launch on first request');
 });
 
 process.on('uncaughtException', (e) => log('uncaught:', e && e.message));

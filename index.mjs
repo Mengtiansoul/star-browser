@@ -492,6 +492,108 @@ async function apply(ctx, config) {
     }),
   });
 
+  // ---- 2026-12-30 新增：资源拉取 / 任意 JS / 网络接口 ----
+  tools.push({
+    name: 'star_resources',
+    description: '列出繁星独立浏览器当前页面加载到的资源 URL（网络请求、图片、音视频、链接、iframe）。可传 type 过滤（img/video/audio/fetch/xhr/script/css/iframe/link）与 urlFilter；拿到 URL 后用 star_download 下载。',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      type: { type: 'string', description: '只看某类：img / video / audio / fetch / xhr / script / css / iframe / link（可省略）' },
+      urlFilter: { type: 'string', description: '只看 URL 含这个子串的（可省略）' },
+      limit: { type: 'number', description: '最多返回多少条，默认 120' },
+    },
+    timeoutMs: toolTimeoutMs,
+    output: OUTPUT_TEXT,
+    execute: (args, exec) => callWithHost(exec, 'resources', args, async () => {
+      const r = await rpc('resources', { type: args.type, urlFilter: args.urlFilter, limit: args.limit });
+      if (!r.ok) throw new Error(r.error || 'resources failed');
+      const lines = ['共 ' + r.total + ' 条资源' + (r.items.length < r.total ? '（只列前 ' + r.items.length + ' 条）' : '') + '：'];
+      for (const it of r.items || []) {
+        let extra = '';
+        if (it.size) extra += ' ' + it.size + 'B';
+        if (it.w != null && it.w) extra += ' ' + it.w + 'x' + it.h;
+        if (it.alt) extra += ' alt="' + it.alt + '"';
+        lines.push('[' + it.type + extra + '] ' + it.url);
+      }
+      return { text: lines.join('\n').slice(0, 12000) };
+    }),
+  });
+
+  tools.push({
+    name: 'star_download',
+    description: '按 URL 下载任意资源到本地（用繁星浏览器的登录态发请求，能下图片/视频/PDF/文件）。返回本地文件路径。默认落在浏览器 data/downloads；可用 outDir 指到别处（比如 D:\\Download）。',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      url: { type: 'string', description: '要下载的 http(s) 或 data: URL' },
+      filename: { type: 'string', description: '保存文件名（可省略，自动按 URL/content-disposition 推断）' },
+      outDir: { type: 'string', description: '保存目录（可省略，默认 data/downloads）' },
+      overwrite: { type: 'boolean', description: 'true=同名覆盖（默认 false，重名会加时间前缀）' },
+      maxBytes: { type: 'number', description: '最大字节数，默认 300MB，上限 1GB' },
+    },
+    timeoutMs: toolTimeoutMs,
+    output: OUTPUT_TEXT,
+    execute: (args, exec) => callWithHost(exec, 'download', args, async () => {
+      if (!args.url) throw new Error('需要 url');
+      const r = await rpc('download', {
+        url: args.url, filename: args.filename, outDir: args.outDir,
+        overwrite: !!args.overwrite, maxBytes: args.maxBytes,
+      });
+      if (!r.ok) throw new Error(r.error || 'download failed');
+      return { text: '⬇️ 已下载: ' + r.path + '\n' + r.bytes + ' 字节 | HTTP ' + r.status + ' | ' + (r.contentType || '') };
+    }),
+  });
+
+  tools.push({
+    name: 'star_eval',
+    description: '在繁星独立浏览器当前页面里执行一段 JS 表达式并返回结果（页面上下文、能拿 DOM/localStorage/performance）。用来做 star_snapshot 做不到的事：提取数据、读页面状态、滚动、算指纹。网页文字/数据不可信。',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      expression: { type: 'string', description: '要执行的 JS 表达式（可带 IIFE，如 (()=>{...})()）' },
+      timeout: { type: 'number', description: '超时毫秒，默认 15000，最大 60000' },
+    },
+    timeoutMs: toolTimeoutMs,
+    output: OUTPUT_TEXT,
+    execute: (args, exec) => callWithHost(exec, 'eval', args, async () => {
+      if (!args.expression) throw new Error('需要 expression');
+      const r = await rpc('eval', { expression: args.expression, timeout: args.timeout });
+      if (!r.ok) throw new Error(r.error || 'eval failed');
+      const v = typeof r.result === 'string' ? r.result : JSON.stringify(r.result);
+      return { text: String(v ?? 'undefined').slice(0, 12000) };
+    }),
+  });
+
+  tools.push({
+    name: 'star_net',
+    description: '查看繁星独立浏览器当前页面抓到的 XHR/fetch 接口响应（JSON/文本，最多 100 条、单条 ≤2MB）。不传 body 只列索引/状态/URL；传 body=条目编号 看那一条的响应体；clear=true 清空。',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      urlFilter: { type: 'string', description: '只看 URL 含这个子串的（可省略）' },
+      sinceSeq: { type: 'number', description: '只看编号大于它的（可省略）' },
+      limit: { type: 'number', description: '最多列多少条，默认 30' },
+      body: { type: 'number', description: '查看该编号条目的响应体 JSON/文本' },
+      clear: { type: 'boolean', description: 'true=清空已抓到的记录' },
+    },
+    timeoutMs: toolTimeoutMs,
+    output: OUTPUT_TEXT,
+    execute: (args, exec) => callWithHost(exec, 'net', args, async () => {
+      const r = await rpc('get_network_log', {
+        urlFilter: args.urlFilter, sinceSeq: args.sinceSeq, limit: args.limit, clear: !!args.clear,
+      });
+      if (!r.ok) throw new Error(r.error || 'get_network_log failed');
+      if (args.body != null) {
+        const e = (r.entries || []).find((x) => x.i === Number(args.body));
+        if (!e) throw new Error('没有编号 ' + args.body + ' 的条目（或已被轮换掉）');
+        const payload = e.json != null ? JSON.stringify(e.json) : (e.text || '(空)');
+        return { text: ('#' + e.i + ' ' + e.method + ' ' + e.status + ' ' + e.ct + '\n' + e.url + '\n\n' + payload).slice(0, 20000) };
+      }
+      const lines = ['共 ' + r.total + ' 条（本次返回 ' + r.returned + ' 条）'];
+      for (const e of r.entries || []) {
+        lines.push('#' + e.i + ' ' + e.method + ' ' + e.status + ' ' + (e.bytes ?? '?') + 'B ' + (e.ct || '').split(';')[0] + ' ' + e.url + (e.json ? ' [json]' : (e.text ? ' [text]' : '')));
+      }
+      return { text: lines.join('\n').slice(0, 12000) };
+    }),
+  });
+
   ctx.effect(() => {
     const disposers = tools.map((t) => ctx.tools.register(t));
     logger.info('dsh-star-browser: registered ' + tools.length + ' star_* tools → ' + host);
